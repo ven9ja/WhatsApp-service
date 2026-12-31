@@ -4,7 +4,7 @@ const qrcode = require('qrcode');
 const pino = require('pino');
 const { createClient } = require('@supabase/supabase-js');
 
-console.log('VERSION 6 - 515 FIX + HEARTBEAT ✅');
+console.log('VERSION 7 - SEND FALLBACK + LOGGING ✅');
 console.log('SUPABASE_URL exists:', !!process.env.SUPABASE_URL);
 console.log('SUPABASE_KEY exists:', !!process.env.SUPABASE_KEY);
 
@@ -76,9 +76,34 @@ async function getJid(phone) {
   if (!sock) return clean + '@s.whatsapp.net';
   try {
     const results = await sock.onWhatsApp(clean);
+    console.log('onWhatsApp result for', clean, JSON.stringify(results));
     if (results && results[0] && results[0].jid) return results[0].jid;
-  } catch(e) { console.log('onWhatsApp check fail, using default JID', e.message); }
+  } catch(e) { console.log('onWhatsApp check fail', e.message); }
   return clean + '@s.whatsapp.net';
+}
+
+async function sendWithFallback(phone, text) {
+  const clean = String(phone).replace('+', '').replace(/\s/g, '');
+  const jidsToTry = [];
+  const firstJid = await getJid(phone);
+  jidsToTry.push(firstJid);
+  const pnJid = clean + '@s.whatsapp.net';
+  if (!jidsToTry.includes(pnJid)) jidsToTry.push(pnJid);
+  const lidOnly = clean + '@lid';
+  if (!jidsToTry.includes(lidOnly)) jidsToTry.push(lidOnly);
+  let lastErr = null;
+  for (const jid of jidsToTry) {
+    try {
+      console.log('Trying send to JID:', jid);
+      const sent = await sock.sendMessage(jid, { text });
+      console.log('Sent OK to', jid, 'ID:', sent.key.id);
+      return sent;
+    } catch(e) {
+      console.log('Send fail to', jid, '|', e.message, '| output:', JSON.stringify(e.output || {}));
+      lastErr = e;
+    }
+  }
+  throw lastErr || new Error('bad-request');
 }
 
 function scheduleRestart(delay) {
@@ -105,6 +130,17 @@ async function start() {
       getMessage: async () => { return { conversation: '' }; }
     });
     sock.ev.on('creds.update', saveCreds);
+    sock.ev.on('messages.upsert', async (m) => {
+      try {
+        for (const msg of (m.messages || [])) {
+          if (!msg.key.fromMe) {
+            const from = msg.key.remoteJid;
+            const text = msg.message?.conversation || msg.message?.extendedTextMessage?.text || '(no text)';
+            console.log('📩 INBOUND from', from, ':', text);
+          }
+        }
+      } catch(e) { console.log('Inbound log fail', e.message); }
+    });
     sock.ev.on('connection.update', async (u) => {
       console.log('Connection update:', JSON.stringify(u));
       if (u.qr) qrCode = await qrcode.toDataURL(u.qr);
@@ -117,7 +153,6 @@ async function start() {
         isReady = false;
         const statusCode = u.lastDisconnect?.error?.output?.statusCode;
         console.log('Connection closed, status:', statusCode, u.lastDisconnect?.error?.message);
-        // FIX 515 LOOP: close old socket BEFORE starting new one
         try { sock?.end(); } catch(e) {}
         try { sock?.ws?.close(); } catch(e) {}
         sock = null;
@@ -127,7 +162,6 @@ async function start() {
           scheduleRestart(10000);
           return;
         }
-        // 515 = restartRequired - wait 10s so WhatsApp no ban us for fast restart
         console.log('Restarting in 10s - old socket closed ✅');
         scheduleRestart(10000);
       }
@@ -160,7 +194,6 @@ app.get('/supabase-test', async (req,res)=>{
     res.send(`Supabase FAIL ❌ : ${e.message}`);
   }
 });
-// RESET - Clear old login, make fresh pairing possible
 app.get('/reset', async (req,res)=>{
   try {
     await supabase.from('auth').delete().neq('id', '');
@@ -191,8 +224,7 @@ app.post('/send', async (req,res)=>{
   if(!isReady) return res.status(503).json({error:'not ready'});
   const {phone,message} = req.body;
   try {
-    const jid = await getJid(phone);
-    const sent = await sock.sendMessage(jid, {text: message});
+    const sent = await sendWithFallback(phone, message);
     res.json({success:true, message_id: sent.key.id});
   } catch(e){ res.status(500).json({error: e.message}); }
 });
@@ -226,10 +258,12 @@ app.get('/send-test', async (req,res)=>{
   const {phone, message} = req.query;
   if(!phone || !message) return res.send('<h1>Use: /send-test?phone=234...&message=Hello</h1>');
   try {
-    const jid = await getJid(phone);
-    const sent = await sock.sendMessage(jid, {text: message});
+    const sent = await sendWithFallback(phone, message);
     res.send(`<h1>Sent ✅</h1><p>To: ${phone}</p><p>Message ID: ${sent.key.id}</p><p><a href="/test">Send another</a></p>`);
-  } catch(e){ res.send(`<h1>Error: ${e.message}</h1>`); }
+  } catch(e){ 
+    console.log('SEND-TEST FINAL FAIL:', e.message);
+    res.send(`<h1>Error: ${e.message}</h1><p>Check Render logs for JID tried</p>`); 
+  }
 });
 
 app.get('/health', (req,res)=> res.json({ status: isReady ? 'ready' : 'not ready', uptime: process.uptime(), time: new Date().toISOString() }));

@@ -143,7 +143,6 @@ app.get('/reset', async (req,res)=>{
 });
 
 app.get('/pair', async (req,res)=>{
-app.get('/pair', async (req,res)=>{
   const phone = req.query.phone;
   if(!phone) return res.send('<h1>Use: /pair?phone=2348012345678</h1>');
   if(!sock) return res.send('<h1>Not ready, wait 10s</h1>');

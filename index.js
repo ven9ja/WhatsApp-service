@@ -4,7 +4,7 @@ const qrcode = require('qrcode');
 const pino = require('pino');
 const { createClient } = require('@supabase/supabase-js');
 
-console.log('VERSION 7 - SEND FALLBACK + LOGGING ✅');
+console.log('VERSION 8 - REAL LID FIX ✅');
 console.log('SUPABASE_URL exists:', !!process.env.SUPABASE_URL);
 console.log('SUPABASE_KEY exists:', !!process.env.SUPABASE_KEY);
 
@@ -70,27 +70,32 @@ async function useSupabaseAuthState() {
   return { state: { creds, keys }, saveCreds };
 }
 
-// Helper: get correct JID - fixes bad-request on send
-async function getJid(phone) {
+// FIX: return REAL LID first, then PN
+async function getJids(phone) {
   const clean = String(phone).replace('+', '').replace(/\s/g, '');
-  if (!sock) return clean + '@s.whatsapp.net';
-  try {
-    const results = await sock.onWhatsApp(clean);
-    console.log('onWhatsApp result for', clean, JSON.stringify(results));
-    if (results && results[0] && results[0].jid) return results[0].jid;
-  } catch(e) { console.log('onWhatsApp check fail', e.message); }
-  return clean + '@s.whatsapp.net';
+  const list = [];
+  if (sock) {
+    try {
+      const results = await sock.onWhatsApp(clean);
+      console.log('onWhatsApp result for', clean, JSON.stringify(results));
+      const r = results && results[0];
+      if (r) {
+        if (r.lid) list.push(r.lid);
+        if (r.jid) list.push(r.jid);
+      }
+    } catch(e) { console.log('onWhatsApp fail', e.message); }
+  }
+  const pn = clean + '@s.whatsapp.net';
+  if (!list.includes(pn)) list.push(pn);
+  return list;
+}
+async function getJid(phone) {
+  const list = await getJids(phone);
+  return list[0];
 }
 
 async function sendWithFallback(phone, text) {
-  const clean = String(phone).replace('+', '').replace(/\s/g, '');
-  const jidsToTry = [];
-  const firstJid = await getJid(phone);
-  jidsToTry.push(firstJid);
-  const pnJid = clean + '@s.whatsapp.net';
-  if (!jidsToTry.includes(pnJid)) jidsToTry.push(pnJid);
-  const lidOnly = clean + '@lid';
-  if (!jidsToTry.includes(lidOnly)) jidsToTry.push(lidOnly);
+  const jidsToTry = await getJids(phone);
   let lastErr = null;
   for (const jid of jidsToTry) {
     try {
@@ -99,7 +104,7 @@ async function sendWithFallback(phone, text) {
       console.log('Sent OK to', jid, 'ID:', sent.key.id);
       return sent;
     } catch(e) {
-      console.log('Send fail to', jid, '|', e.message, '| output:', JSON.stringify(e.output || {}));
+      console.log('Send fail to', jid, '|', e.message);
       lastErr = e;
     }
   }
@@ -173,7 +178,6 @@ async function start() {
 }
 start();
 
-// HEARTBEAT - every 4 minutes, keeps Render + WhatsApp alive
 setInterval(() => {
   console.log(`💓 HEARTBEAT alive | WhatsApp: ${isReady ? 'connected' : 'disconnected'} | Time: ${new Date().toLocaleString("en-NG", { timeZone: "Africa/Lagos" })}`);
   fetch(`http://127.0.0.1:${PORT}/`).catch(() => {});

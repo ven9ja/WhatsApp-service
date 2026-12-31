@@ -4,7 +4,7 @@ const qrcode = require('qrcode');
 const pino = require('pino');
 const { createClient } = require('@supabase/supabase-js');
 
-console.log('VERSION 5 - 515 FIX + HEARTBEAT ✅');
+console.log('VERSION 6 - 515 FIX + HEARTBEAT ✅');
 console.log('SUPABASE_URL exists:', !!process.env.SUPABASE_URL);
 console.log('SUPABASE_KEY exists:', !!process.env.SUPABASE_KEY);
 
@@ -73,6 +73,7 @@ async function useSupabaseAuthState() {
 // Helper: get correct JID - fixes bad-request on send
 async function getJid(phone) {
   const clean = String(phone).replace('+', '').replace(/\s/g, '');
+  if (!sock) return clean + '@s.whatsapp.net';
   try {
     const results = await sock.onWhatsApp(clean);
     if (results && results[0] && results[0].jid) return results[0].jid;
@@ -108,7 +109,7 @@ async function start() {
       console.log('Connection update:', JSON.stringify(u));
       if (u.qr) qrCode = await qrcode.toDataURL(u.qr);
       if (u.connection === 'open') { 
-        isReady = true; qrCode = null; 
+        isReady = true; qrCode = null; isStarting = false;
         console.log('WhatsApp ready ✅');
         await saveCreds();
       }
@@ -123,16 +124,17 @@ async function start() {
         if (statusCode === DisconnectReason.loggedOut) {
           console.log('Logged out - clearing auth, need re-pair');
           try { await supabase.from('auth').delete().neq('id', ''); } catch(e){}
-          scheduleRestart(5000);
+          scheduleRestart(10000);
           return;
         }
-        console.log('Restarting in 5s - old socket closed ✅');
-        scheduleRestart(5000);
+        // 515 = restartRequired - wait 10s so WhatsApp no ban us for fast restart
+        console.log('Restarting in 10s - old socket closed ✅');
+        scheduleRestart(10000);
       }
     });
   } catch(e) {
     console.log('Start error:', e);
-    scheduleRestart(5000);
+    scheduleRestart(10000);
   }
 }
 start();

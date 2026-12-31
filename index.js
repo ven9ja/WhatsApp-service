@@ -4,13 +4,14 @@ const qrcode = require('qrcode');
 const pino = require('pino');
 const { createClient } = require('@supabase/supabase-js');
 
-console.log('VERSION 4 - SUPABASE FIXED ✅');
+console.log('VERSION 5 - 515 FIX + HEARTBEAT ✅');
 console.log('SUPABASE_URL exists:', !!process.env.SUPABASE_URL);
 console.log('SUPABASE_KEY exists:', !!process.env.SUPABASE_KEY);
 
 const app = express();
 app.use(express.json());
-let sock, qrCode = null, isReady = false, isStarting = false;
+const PORT = process.env.PORT || 3000;
+let sock, qrCode = null, isReady = false, isStarting = false, restartTimer = null;
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY);
 
@@ -69,6 +70,22 @@ async function useSupabaseAuthState() {
   return { state: { creds, keys }, saveCreds };
 }
 
+// Helper: get correct JID - fixes bad-request on send
+async function getJid(phone) {
+  const clean = String(phone).replace('+', '').replace(/\s/g, '');
+  try {
+    const results = await sock.onWhatsApp(clean);
+    if (results && results[0] && results[0].jid) return results[0].jid;
+  } catch(e) { console.log('onWhatsApp check fail, using default JID', e.message); }
+  return clean + '@s.whatsapp.net';
+}
+
+function scheduleRestart(delay) {
+  if (restartTimer) clearTimeout(restartTimer);
+  isStarting = false;
+  restartTimer = setTimeout(start, delay);
+}
+
 async function start() {
   if (isStarting) return;
   isStarting = true;
@@ -80,9 +97,11 @@ async function start() {
       auth: state, 
       logger: pino({level:'silent'}),
       printQRInTerminal: false,
-      browser: ['Chrome', '20.0', '1.0'],
+      browser: ['Ubuntu', 'Chrome', '121.0.0.0'],
       syncFullHistory: false,
-      markOnlineOnConnect: false
+      markOnlineOnConnect: true,
+      keepAliveIntervalMs: 30000,
+      getMessage: async () => { return { conversation: '' }; }
     });
     sock.ev.on('creds.update', saveCreds);
     sock.ev.on('connection.update', async (u) => {
@@ -97,30 +116,37 @@ async function start() {
         isReady = false;
         const statusCode = u.lastDisconnect?.error?.output?.statusCode;
         console.log('Connection closed, status:', statusCode, u.lastDisconnect?.error?.message);
+        // FIX 515 LOOP: close old socket BEFORE starting new one
+        try { sock?.end(); } catch(e) {}
+        try { sock?.ws?.close(); } catch(e) {}
+        sock = null;
         if (statusCode === DisconnectReason.loggedOut) {
           console.log('Logged out - clearing auth, need re-pair');
           try { await supabase.from('auth').delete().neq('id', ''); } catch(e){}
-          isStarting = false;
-          setTimeout(start, 5000);
+          scheduleRestart(5000);
           return;
         }
-        if (statusCode === DisconnectReason.restartRequired) {
-          console.log('Restart required - restarting');
-          isStarting = false;
-          setTimeout(start, 2000);
-          return;
-        }
-        isStarting = false;
-        setTimeout(start, 5000);
+        console.log('Restarting in 5s - old socket closed ✅');
+        scheduleRestart(5000);
       }
     });
   } catch(e) {
     console.log('Start error:', e);
-    isStarting = false;
-    setTimeout(start, 5000);
+    scheduleRestart(5000);
   }
 }
 start();
+
+// HEARTBEAT - every 4 minutes, keeps Render + WhatsApp alive
+setInterval(() => {
+  console.log(`💓 HEARTBEAT alive | WhatsApp: ${isReady ? 'connected' : 'disconnected'} | Time: ${new Date().toLocaleString("en-NG", { timeZone: "Africa/Lagos" })}`);
+  fetch(`http://127.0.0.1:${PORT}/`).catch(() => {});
+  fetch(`https://whatsapp-service-k1br.onrender.com/`).catch(() => {});
+  if (!sock && !isStarting) {
+    console.log('💓 Socket dead - restarting...');
+    start();
+  }
+}, 240000);
 
 app.get('/supabase-test', async (req,res)=>{
   try {
@@ -146,6 +172,7 @@ app.get('/pair', async (req,res)=>{
   const phone = req.query.phone;
   if(!phone) return res.send('<h1>Use: /pair?phone=2348012345678</h1>');
   if(!sock) return res.send('<h1>Not ready, wait 10s</h1>');
+  if(isReady) return res.send('<h1>Already connected ✅ - no need pair again</h1>');
   try {
     const code = await sock.requestPairingCode(phone);
     res.send(`<h1>Code: ${code}</h1><p>WhatsApp → Linked Devices → Link with phone number instead</p>`);
@@ -161,25 +188,31 @@ app.get('/qr', (req,res)=>{
 app.post('/send', async (req,res)=>{
   if(!isReady) return res.status(503).json({error:'not ready'});
   const {phone,message} = req.body;
-  const jid = phone.replace('+','')+'@s.whatsapp.net';
-  const sent = await sock.sendMessage(jid, {text: message});
-  res.json({success:true, message_id: sent.key.id});
+  try {
+    const jid = await getJid(phone);
+    const sent = await sock.sendMessage(jid, {text: message});
+    res.json({success:true, message_id: sent.key.id});
+  } catch(e){ res.status(500).json({error: e.message}); }
 });
 
 app.post('/edit', async (req,res)=>{
   if(!isReady) return res.status(503).json({error:'not ready'});
   const {phone,message_id,message} = req.body;
-  const jid = phone.replace('+','')+'@s.whatsapp.net';
-  await sock.sendMessage(jid, {text: message, edit: {remoteJid: jid, id: message_id, fromMe: true}});
-  res.json({success:true});
+  try {
+    const jid = await getJid(phone);
+    await sock.sendMessage(jid, {text: message, edit: {remoteJid: jid, id: message_id, fromMe: true}});
+    res.json({success:true});
+  } catch(e){ res.status(500).json({error: e.message}); }
 });
 
 app.post('/delete', async (req,res)=>{
   if(!isReady) return res.status(503).json({error:'not ready'});
   const {phone,message_id} = req.body;
-  const jid = phone.replace('+','')+'@s.whatsapp.net';
-  await sock.sendMessage(jid, {delete: {remoteJid: jid, id: message_id, fromMe: true}});
-  res.json({success:true});
+  try {
+    const jid = await getJid(phone);
+    await sock.sendMessage(jid, {delete: {remoteJid: jid, id: message_id, fromMe: true}});
+    res.json({success:true});
+  } catch(e){ res.status(500).json({error: e.message}); }
 });
 
 app.get('/test', (req,res)=>{
@@ -191,12 +224,14 @@ app.get('/send-test', async (req,res)=>{
   const {phone, message} = req.query;
   if(!phone || !message) return res.send('<h1>Use: /send-test?phone=234...&message=Hello</h1>');
   try {
-    const jid = phone.replace('+','') + '@s.whatsapp.net';
+    const jid = await getJid(phone);
     const sent = await sock.sendMessage(jid, {text: message});
     res.send(`<h1>Sent ✅</h1><p>To: ${phone}</p><p>Message ID: ${sent.key.id}</p><p><a href="/test">Send another</a></p>`);
   } catch(e){ res.send(`<h1>Error: ${e.message}</h1>`); }
 });
 
+app.get('/health', (req,res)=> res.json({ status: isReady ? 'ready' : 'not ready', uptime: process.uptime(), time: new Date().toISOString() }));
+
 app.get('/', (req,res)=> res.json({status: isReady?'ready':'not ready', supabase: !!process.env.SUPABASE_URL}));
 
-app.listen(process.env.PORT||3000, ()=> console.log('running'));
+app.listen(PORT, ()=> console.log('running'));

@@ -132,7 +132,17 @@ app.get('/supabase-test', async (req,res)=>{
     res.send(`Supabase FAIL ❌ : ${e.message}`);
   }
 });
+// RESET - Clear old login, make fresh pairing possible
+app.get('/reset', async (req,res)=>{
+  try {
+    await supabase.from('auth').delete().neq('id', '');
+    isReady = false;
+    qrCode = null;
+    res.send('<h1>Auth cleared ✅</h1><p>Now go to Render and do Manual Deploy > Deploy, then open /pair again</p>');
+  } catch(e){ res.send(`<h1>Reset Error: ${e.message}</h1>`); }
+});
 
+app.get('/pair', async (req,res)=>{
 app.get('/pair', async (req,res)=>{
   const phone = req.query.phone;
   if(!phone) return res.send('<h1>Use: /pair?phone=2348012345678</h1>');

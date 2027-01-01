@@ -4,12 +4,22 @@ const qrcode = require('qrcode');
 const pino = require('pino');
 const { createClient } = require('@supabase/supabase-js');
 
-console.log('VERSION 8 - REAL LID FIX ✅');
+console.log('VERSION 9 - CORS + VEND9JA BACKEND ✅');
 console.log('SUPABASE_URL exists:', !!process.env.SUPABASE_URL);
 console.log('SUPABASE_KEY exists:', !!process.env.SUPABASE_KEY);
 
 const app = express();
 app.use(express.json());
+
+// CORS - allow Vend9ja frontend (Netlify) to call this service
+app.use((req, res, next) => {
+  res.header('Access-Control-Allow-Origin', '*');
+  res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  if (req.method === 'OPTIONS') return res.sendStatus(200);
+  next();
+});
+
 const PORT = process.env.PORT || 3000;
 let sock, qrCode = null, isReady = false, isStarting = false, restartTimer = null;
 
@@ -30,7 +40,6 @@ async function useSupabaseAuthState() {
     console.log('No creds found, creating new -', credsErr?.message || 'new user');
     creds = initAuthCreds();
   }
-
   const saveCreds = async () => {
     try {
       const { error } = await supabase.from('auth').upsert({ id: 'creds', data: JSON.stringify(creds, BufferJSON.replacer) });
@@ -38,7 +47,6 @@ async function useSupabaseAuthState() {
       else console.log('Save creds OK ✅');
     } catch(e) { console.log('Save creds error', e.message); }
   };
-
   const keys = {
     get: async (type, ids) => {
       const data = {};
@@ -66,11 +74,9 @@ async function useSupabaseAuthState() {
       results.forEach(r => { if (r.error) console.log('Keys set FAIL ❌', r.error.message); });
     }
   };
-
   return { state: { creds, keys }, saveCreds };
 }
 
-// FIX: return REAL LID first, then PN
 async function getJids(phone) {
   const clean = String(phone).replace('+', '').replace(/\s/g, '');
   const list = [];
@@ -93,7 +99,6 @@ async function getJid(phone) {
   const list = await getJids(phone);
   return list[0];
 }
-
 async function sendWithFallback(phone, text) {
   const jidsToTry = await getJids(phone);
   let lastErr = null;
@@ -110,13 +115,11 @@ async function sendWithFallback(phone, text) {
   }
   throw lastErr || new Error('bad-request');
 }
-
 function scheduleRestart(delay) {
   if (restartTimer) clearTimeout(restartTimer);
   isStarting = false;
   restartTimer = setTimeout(start, delay);
 }
-
 async function start() {
   if (isStarting) return;
   isStarting = true;
@@ -206,7 +209,6 @@ app.get('/reset', async (req,res)=>{
     res.send('<h1>Auth cleared ✅</h1><p>Now go to Render and do Manual Deploy > Deploy, then open /pair again</p>');
   } catch(e){ res.send(`<h1>Reset Error: ${e.message}</h1>`); }
 });
-
 app.get('/pair', async (req,res)=>{
   const phone = req.query.phone;
   if(!phone) return res.send('<h1>Use: /pair?phone=2348012345678</h1>');
@@ -217,7 +219,6 @@ app.get('/pair', async (req,res)=>{
     res.send(`<h1>Code: ${code}</h1><p>WhatsApp → Linked Devices → Link with phone number instead</p>`);
   } catch(e){ res.send(`<h1>Error: ${e.message}</h1>`); }
 });
-
 app.get('/qr', (req,res)=>{
   if(isReady) return res.send('<h1>Connected ✅</h1>');
   if(!qrCode) return res.send('<h1>QR not ready, wait 10s and refresh</h1>');
@@ -233,6 +234,34 @@ app.post('/send', async (req,res)=>{
   } catch(e){ res.status(500).json({error: e.message}); }
 });
 
+// VEND9JA BACKEND - new order: send to vendor + customer in one call
+app.post('/vend9ja/order', async (req,res)=>{
+  if(!isReady) return res.status(503).json({error:'not ready'});
+  const {vendor_phone, customer_phone, customer_name, order_number, total, items} = req.body;
+  try {
+    const results = {};
+    if (vendor_phone) {
+      const s = await sendWithFallback(vendor_phone, `🔔 New order! ${order_number || ''}\nCustomer: ${customer_name || ''}\nTotal: ₦${total || ''}\n${items || ''}\nCheck Vend9ja dashboard.`);
+      results.vendor_id = s.key.id;
+    }
+    if (customer_phone) {
+      const s = await sendWithFallback(customer_phone, `Hello ${customer_name || ''}, your order ${order_number || ''} don enter ✅\nTotal: ₦${total || ''}\nVendor dey prepare am. Thank you for shopping with Vend9ja.`);
+      results.customer_id = s.key.id;
+    }
+    res.json({success:true, ...results});
+  } catch(e){ res.status(500).json({error: e.message}); }
+});
+
+// VEND9JA BACKEND - order status update: vendor dashboard already dey call /send, but this one na for backend use
+app.post('/vend9ja/status', async (req,res)=>{
+  if(!isReady) return res.status(503).json({error:'not ready'});
+  const {phone, order_number, status} = req.body;
+  try {
+    const sent = await sendWithFallback(phone, `Your order ${order_number || ''} update: ${status}\nThank you for shopping with Vend9ja.`);
+    res.json({success:true, message_id: sent.key.id});
+  } catch(e){ res.status(500).json({error: e.message}); }
+});
+
 app.post('/edit', async (req,res)=>{
   if(!isReady) return res.status(503).json({error:'not ready'});
   const {phone,message_id,message} = req.body;
@@ -242,7 +271,6 @@ app.post('/edit', async (req,res)=>{
     res.json({success:true});
   } catch(e){ res.status(500).json({error: e.message}); }
 });
-
 app.post('/delete', async (req,res)=>{
   if(!isReady) return res.status(503).json({error:'not ready'});
   const {phone,message_id} = req.body;
@@ -252,11 +280,9 @@ app.post('/delete', async (req,res)=>{
     res.json({success:true});
   } catch(e){ res.status(500).json({error: e.message}); }
 });
-
 app.get('/test', (req,res)=>{
   res.send(`<html><body style="font-family:sans-serif;max-width:400px;margin:40px auto;padding:20px"><h2>WhatsApp Test</h2><form action="/send-test" method="GET"><p>Phone:</p><input name="phone" placeholder="2348012345678" required style="width:100%;padding:10px;margin-bottom:10px"><p>Message:</p><input name="message" placeholder="Hello from bot" required style="width:100%;padding:10px;margin-bottom:10px"><button style="width:100%;padding:12px;background:#25D366;color:white;border:none;border-radius:8px">Send</button></form></body></html>`);
 });
-
 app.get('/send-test', async (req,res)=>{
   if(!isReady) return res.send('<h1>Not ready — wait small</h1>');
   const {phone, message} = req.query;
@@ -269,9 +295,6 @@ app.get('/send-test', async (req,res)=>{
     res.send(`<h1>Error: ${e.message}</h1><p>Check Render logs for JID tried</p>`); 
   }
 });
-
 app.get('/health', (req,res)=> res.json({ status: isReady ? 'ready' : 'not ready', uptime: process.uptime(), time: new Date().toISOString() }));
-
 app.get('/', (req,res)=> res.json({status: isReady?'ready':'not ready', supabase: !!process.env.SUPABASE_URL}));
-
 app.listen(PORT, ()=> console.log('running'));
